@@ -38,6 +38,7 @@ module SymFC.WHNF
 import Control.Applicative (liftA3)
 import Control.Arrow ((>>>))
 import Control.Monad (join, unless, (>=>))
+import Control.Monad qualified as Monad
 import Control.Monad.Cont (ContT)
 import Control.Monad.Trans (MonadTrans (lift))
 import Control.Monad.Except (ExceptT (..))
@@ -603,6 +604,9 @@ coercion = do
   let tag = fromIntegral $ dataConTagZ unitDataCon
   pure $ Con (EnumCon tag unitTyCon)
 
+raisedException :: WHNF' shr
+raisedException = mkBottom $ Raise coercion
+
 -- | Create an argument thunk.
 --
 -- This will attempt to resolve a variable argument to avoid nested closures. If
@@ -656,6 +660,11 @@ variable @es env var = withExit \exit -> do
           True -> EnumCon (fromIntegral $ dataConTagZ dc) tc
           False -> DataCon dc []
     thunk <- newIORef' $ WHNF whnf
+    put $ extend global var thunk
+    pure thunk
+
+  exitJust (Monad.guard $ GHC.isDeadEndId var) \() -> do
+    thunk <- newIORef' $ WHNF raisedException
     put $ extend global var thunk
     pure thunk
 
