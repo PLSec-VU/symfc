@@ -38,6 +38,7 @@ module SymFC.WHNF
 import Control.Applicative (liftA3)
 import Control.Arrow ((>>>))
 import Control.Monad (join, unless, (>=>))
+import Control.Monad qualified as Monad
 import Control.Monad.Cont (ContT)
 import Control.Monad.Trans (MonadTrans (lift))
 import Control.Monad.Except (ExceptT (..))
@@ -318,7 +319,7 @@ type Runtime = ExceptT Bottom Union
 data Bottom where
   -- TODO: We can call diverge whenever GHC already found out that an expression
   -- will diverge.
-  -- Diverge :: Bottom
+  Bound :: Bottom
   Unreachable :: Bottom
   UndefinedBehaviour :: Bottom
   -- TODO: Not sure what we want to do with raise regarding merging.
@@ -328,7 +329,7 @@ data Bottom where
 
 instance Outputable Bottom where
   ppr = \case
-    -- Diverge -> "⊥"
+    Bound -> "⊥ₖ"
     Unreachable -> "∅"
     UndefinedBehaviour -> "?"
     Raise expr -> "raise#" <+> ppr expr
@@ -632,13 +633,17 @@ variable @es env var = withExit \exit -> do
   global <- lift $ get @Global
   exitJust (lookup global var) pure
 
+  -- Extend global environment helper function.
+  let extend' kind = do
+        thunk <- newIORef' kind
+        put $ extend global var thunk
+        pure thunk
+
   -- Try to resolve the variable through an unfolding. We additionally extend
   -- the global environment if we succeeded.
   let lookupUnfolding = GHC.maybeUnfoldingTemplate . GHC.realIdUnfolding
   exitJust (lookupUnfolding var) \body -> do
-    thunk <- newIORef' $ Thunk emptyEnv body
-    put $ extend global var thunk
-    pure thunk
+    extend' $ Thunk emptyEnv body
 
   -- Wrap a data constructor and add it to the global environment.
   exitJust (GHC.isDataConId_maybe var) \dc -> do
@@ -646,9 +651,12 @@ variable @es env var = withExit \exit -> do
     let whnf = pure $ Con case isEnumerationTyCon tc of
           True -> EnumCon (fromIntegral $ dataConTagZ dc) tc
           False -> DataCon dc []
-    thunk <- newIORef' $ WHNF whnf
-    put $ extend global var thunk
-    pure thunk
+    extend' $ WHNF whnf
+
+  -- Some diverging expressions do not have an unfolding. We improve coverage by
+  -- using the recursion bound.
+  exitJust (Monad.guard $ GHC.isDeadEndId var) \_ -> do
+    extend' $ WHNF (mkBottom Bound)
 
   let err = "Could not resolve global variable '" <> ppr var <> "'"
   lift $ throwError_ @SDoc err
@@ -1074,6 +1082,7 @@ primitive' @es = \case
   HaltOp -> PAny :-> RS PAny ## \_ -> throwError_ @SDoc "'halt' was called!"
   ValidOp -> PBool :-> PAny :-> RS (PTuple2 PResult PAny) ## \boolean unit -> do
     let isValid = Grisette.onUnion @Union \case
+          Left Bound -> Grisette.false
           Left Unreachable -> Grisette.true
           Left UndefinedBehaviour -> Grisette.false
           Left Raise {} -> Grisette.false
@@ -1083,6 +1092,7 @@ primitive' @es = \case
     pure $ pure (pure solution, unit)
   SatisfiableOp -> PBool :-> PAny :-> RS (PTuple2 PResult PAny) ## \boolean unit -> do
     let isSat = Grisette.onUnion @Union \case
+          Left Bound -> Grisette.false
           Left Unreachable -> Grisette.false
           Left UndefinedBehaviour -> Grisette.false
           Left Raise {} -> Grisette.false
